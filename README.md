@@ -7,7 +7,8 @@ Automated pipeline for discovering, auditing, and scoring German university stud
 ```text
 .
 ├── daad_search.py              # Search DAAD API & populate/update the Applications Google Sheet (31-col A:AE schema)
-├── fetch_clean.py              # Lightweight HTML & in-memory PDF (pypdf) extractor for university & DAAD pages
+├── fetch_clean.py              # Lightweight HTML & in-memory PDF (pypdf) extractor (--admissions-only + /tmp/fc_cache)
+├── deepseek_worker.py          # External DeepSeek worker for low-cost Gate-1 screening & extraction (reads .env)
 ├── token_stats.py              # Parse Antigravity transcript logs for per-programme & coordinator token telemetry (M tokens)
 ├── gdrive_mcp.py               # FastMCP server for Google Drive (Docs, PDFs, Sheets, file upload/download)
 ├── requirements.txt            # Python dependencies
@@ -15,7 +16,7 @@ Automated pipeline for discovering, auditing, and scoring German university stud
     ├── daad-search/
     │   └── SKILL.md            # Skill instructions for DAAD programme search & sheet setup
     └── daad-evaluate/
-        └── SKILL.md            # Skill instructions for zero-trust programme evaluation, scoring & token tracking
+        └── SKILL.md            # Skill instructions for zero-trust evaluation, external/subagent routing & token tracking
 ```
 
 ## Setup
@@ -27,7 +28,8 @@ Automated pipeline for discovering, auditing, and scoring German university stud
    # pip install --break-system-packages -r requirements.txt
    ```
 2. Place your Google Service Account JSON key at `/root/AGY/gsheets-sa.json` (gitignored; never commit credentials).
-3. Share your target Google Sheet / Drive folder with the service account email.
+3. Optional (for external DeepSeek Gate-1 screening): add `DEEPSEEK_API_KEY=...` to `/root/AGY/.env` (gitignored).
+4. Share your target Google Sheet / Drive folder with the service account email.
 
 ## Key Scripts
 
@@ -42,18 +44,24 @@ python3 daad_search.py "energy" --master --english --no-tuition --winter --tab "
 ```
 
 ### 2. `fetch_clean.py`
-Extracts clean main-body text, relevant admission/regulation links, DAAD fee/detail blocks, and keyword-filtered text from large German *Prüfungsordnung* / *Zulassungsordnung* PDFs:
+Extracts clean main-body text, relevant admission/regulation links, DAAD fee/detail blocks, and keyword-filtered text from large German *Prüfungsordnung* / *Zulassungsordnung* PDFs. Supports `--admissions-only` (~5,000 chars of admission/fee/deadline/language lines + top 12 links) and a 6-hour `/tmp/fc_cache` HTTP cache (`--no-cache` to bypass):
 ```bash
-python3 fetch_clean.py "https://example.edu/admission" --links --max-chars 14000
+python3 fetch_clean.py "https://example.edu/admission" --admissions-only --links
 ```
 
-### 3. `token_stats.py`
+### 3. `deepseek_worker.py`
+Offloads Gate-1 dealbreaker screening (or full extraction) to DeepSeek (`deepseek-chat` via `DEEPSEEK_API_KEY` in `.env`) using `fetch_clean.py` function calling and outputs compact JSON + exact token telemetry:
+```bash
+python3 deepseek_worker.py --tab Energy --rows 57-61 --only-pending --mode gate1
+```
+
+### 4. `token_stats.py`
 Computes exact input/output token usage (in millions) and human-readable model labels (`flash (gemini-4-hydrogen-tiered-high)`, `coordinator (gemini-4-hydrogen-medium)`) from Antigravity conversation transcripts for columns `AD:AE` and sheet `INSIGHTS`:
 ```bash
 python3 token_stats.py <conversation_id> [--start-step N --end-step M] --json
 ```
 
-### 4. `gdrive_mcp.py`
+### 5. `gdrive_mcp.py`
 MCP server exposing Google Drive operations (`list_files`, `search_files`, `read_document`, `download_file`, `upload_file`, `create_google_doc`, `create_folder`).
 
 ## Skills

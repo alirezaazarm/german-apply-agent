@@ -8,6 +8,7 @@
 
 requests>=2.34.2
 pypdf>=7.2.0
+python-dotenv>=1.0.0
 google-api-python-client>=2.202.0
 google-auth>=2.63.1
 google-auth-httplib2>=0.4.4

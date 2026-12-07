@@ -14,9 +14,15 @@ import hashlib
 import html as html_lib
 from html.parser import HTMLParser
 import io
+import json
+import os
 import re
+import time
 from urllib.parse import urljoin
 import requests
+
+CACHE_DIR = "/tmp/fc_cache"
+CACHE_TTL_SECONDS = 6 * 3600
 
 try:
     from pypdf import PdfReader
@@ -192,40 +198,110 @@ def score_link(label, href):
     return score
 
 
-def fetch_one(url, show_links=False, max_chars=14000, pdf_query=None):
-    print(f"=== URL: {url} ===")
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=14, allow_redirects=True)
-    except Exception as exc:
-        print(f"ERROR: {exc}\n")
-        return
+ADMISSIONS_TERMS = (
+    "admiss", "zulass", "zugang", "voraussetzung", "require", "eligib",
+    "gpa", "grade", "note", "ects", "credit", "auflage", "condition",
+    "tuition", "fee", "gebühr", "beitrag", "cost", "kosten", "semester",
+    "deadlin", "frist", "apply", "bewerb", "portal", "uni-assist", "vpd",
+    "language", "sprach", "english", "englisch", "german", "deutsch",
+    "toefl", "ielts", "dsh", "testdaf", "gre", "gmat", "interview",
+    "gespräch", "exam", "eignung", "aptitude", "winter", "summer",
+    "sommer", "intake", "weiterbild", "professional", "discontin", "eingestellt",
+)
 
-    print(f"FINAL_URL: {resp.url} | STATUS: {resp.status_code}")
-    if resp.status_code >= 400:
-        print(f"HTTP_ERROR: {resp.status_code}\n")
-        return
 
+def filter_admissions_lines(clean_text, max_chars=5000):
+    """Keep lines matching admission/fee/deadline/language keywords plus +-2 context lines."""
+    lines = clean_text.splitlines()
+    if len(clean_text) <= max_chars:
+        return clean_text
+    keep = set()
+    for i, ln in enumerate(lines):
+        low = ln.lower()
+        if i < 6 or any(t in low for t in ADMISSIONS_TERMS):
+            for j in range(max(0, i - 2), min(len(lines), i + 3)):
+                keep.add(j)
+    out = []
+    last = -1
+    for i in sorted(keep):
+        if last != -1 and i > last + 1:
+            out.append("...")
+        out.append(lines[i])
+        last = i
+    filtered = "\n".join(out)
+    if len(filtered) > max_chars:
+        filtered = filtered[:max_chars] + f"\n... [TRUNCATED {len(filtered) - max_chars} chars]"
+    return filtered
+
+
+def _cached_get(url, use_cache=True):
+    """Fetch URL with optional /tmp/fc_cache (6h TTL). Returns (final_url, status, ctype, content_bytes)."""
+    h = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    meta_path = os.path.join(CACHE_DIR, f"{h}.json")
+    body_path = os.path.join(CACHE_DIR, f"{h}.bin")
+    if use_cache and os.path.exists(meta_path) and os.path.exists(body_path):
+        if time.time() - os.path.getmtime(meta_path) < CACHE_TTL_SECONDS:
+            try:
+                meta = json.loads(open(meta_path, "r", encoding="utf-8").read())
+                body = open(body_path, "rb").read()
+                return meta["final_url"], meta["status"], meta["ctype"], body, True
+            except Exception:
+                pass
+    resp = requests.get(url, headers=HEADERS, timeout=14, allow_redirects=True)
     ctype = (resp.headers.get("Content-Type") or "").lower()
-    if "application/pdf" in ctype or (resp.url.lower().split("?")[0].endswith(".pdf") and resp.content[:4] == b"%PDF"):
-        extract_pdf_text(resp.content, resp.url, max_chars=max_chars, pdf_query=pdf_query)
-        print()
-        return
+    if use_cache and resp.status_code < 500:
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(meta_path, "w", encoding="utf-8") as mf:
+                json.dump({"final_url": resp.url, "status": resp.status_code, "ctype": ctype}, mf)
+            with open(body_path, "wb") as bf:
+                bf.write(resp.content)
+        except Exception:
+            pass
+    return resp.url, resp.status_code, ctype, resp.content, False
 
-    raw_html = resp.text
-    if "daad.de/" in resp.url and "hsk-detail-" in raw_html:
+
+def fetch_url_clean(url, show_links=False, max_chars=14000, pdf_query=None, admissions_only=False, use_cache=True):
+    """Fetch and clean one URL, returning the formatted text output as a string."""
+    buf = [f"=== URL: {url} ==="]
+    try:
+        final_url, status, ctype, content_bytes, from_cache = _cached_get(url, use_cache=use_cache)
+    except Exception as exc:
+        buf.append(f"ERROR: {exc}\n")
+        return "\n".join(buf)
+
+    cache_tag = " | CACHED" if from_cache else ""
+    buf.append(f"FINAL_URL: {final_url} | STATUS: {status}{cache_tag}")
+    if status >= 400:
+        buf.append(f"HTTP_ERROR: {status}\n")
+        return "\n".join(buf)
+
+    if "application/pdf" in ctype or (final_url.lower().split("?")[0].endswith(".pdf") and content_bytes[:4] == b"%PDF"):
+        out_io = io.StringIO()
+        import contextlib
+        with contextlib.redirect_stdout(out_io):
+            extract_pdf_text(content_bytes, final_url, max_chars=max_chars, pdf_query=pdf_query)
+        buf.append(out_io.getvalue().rstrip())
+        buf.append("")
+        return "\n".join(buf)
+
+    raw_html = content_bytes.decode("utf-8", errors="replace")
+    if "daad.de/" in final_url and "hsk-detail-" in raw_html:
         daad_meta = parse_daad_summary(raw_html)
         if daad_meta:
-            print("DAAD_PARSED:", daad_meta)
+            buf.append(f"DAAD_PARSED: {daad_meta}")
 
-    parser = CleanHTMLParser(resp.url)
+    parser = CleanHTMLParser(final_url)
     parser.feed(raw_html)
 
     raw_text = "".join(parser.chunks)
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw_text.splitlines()]
     clean_text = "\n".join(ln for ln in lines if ln)
-    if len(clean_text) > max_chars:
+    if admissions_only:
+        clean_text = filter_admissions_lines(clean_text, max_chars=max_chars)
+    elif len(clean_text) > max_chars:
         clean_text = clean_text[:max_chars] + f"\n... [TRUNCATED {len(clean_text) - max_chars} chars]"
-    print(clean_text)
+    buf.append(clean_text)
 
     if show_links and parser.links:
         seen = set()
@@ -238,24 +314,41 @@ def fetch_one(url, show_links=False, max_chars=14000, pdf_query=None):
             if sc > 0:
                 ranked.append((sc, label[:80], href))
         ranked.sort(key=lambda x: x[0], reverse=True)
+        limit = 12 if admissions_only else 25
         if ranked:
-            print("\nRELEVANT_LINKS:")
-            for _, label, href in ranked[:25]:
-                print(f"  - [{label or 'link'}] {href}")
-    print()
+            buf.append("\nRELEVANT_LINKS:")
+            for _, label, href in ranked[:limit]:
+                buf.append(f"  - [{label or 'link'}] {href}")
+    buf.append("")
+    return "\n".join(buf)
+
+
+def fetch_one(url, show_links=False, max_chars=14000, pdf_query=None, admissions_only=False, use_cache=True):
+    print(fetch_url_clean(url, show_links=show_links, max_chars=max_chars, pdf_query=pdf_query, admissions_only=admissions_only, use_cache=use_cache))
 
 
 def main():
     p = argparse.ArgumentParser(description="Clean web/PDF fetcher for DAAD evaluation workers")
     p.add_argument("urls", nargs="+", help="One or more URLs to fetch")
     p.add_argument("--links", action="store_true", help="Print ranked relevant links from HTML pages")
-    p.add_argument("--max-chars", type=int, default=14000, help="Max clean text characters per URL")
+    p.add_argument("--max-chars", type=int, default=None, help="Max clean text characters per URL (default 14000, or 5000 with --admissions-only)")
     p.add_argument("--pdf-query", default=None, help="Comma-separated search terms for filtering large PDFs")
+    p.add_argument("--admissions-only", action="store_true", help="Filter HTML text to admission/fee/deadline/language lines only")
+    p.add_argument("--no-cache", action="store_true", help="Bypass /tmp/fc_cache")
     args = p.parse_args()
 
-    per_url_cap = max(4000, args.max_chars // max(1, len(args.urls)))
+    default_cap = 5000 if args.admissions_only else 14000
+    cap = args.max_chars if args.max_chars is not None else default_cap
+    per_url_cap = max(3000, cap // max(1, len(args.urls)))
     for u in args.urls:
-        fetch_one(u, show_links=args.links, max_chars=per_url_cap, pdf_query=args.pdf_query)
+        fetch_one(
+            u,
+            show_links=args.links,
+            max_chars=per_url_cap,
+            pdf_query=args.pdf_query,
+            admissions_only=args.admissions_only,
+            use_cache=not args.no_cache,
+        )
 
 
 if __name__ == "__main__":

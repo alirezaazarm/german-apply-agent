@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""
+External DeepSeek worker for DAAD Zero-Trust Gate-1 screening and extraction.
+
+Uses DEEPSEEK_API_KEY from /root/AGY/.env and fetch_clean.fetch_url_clean()
+to offload high-volume Gate-1 dealbreaker checks (and optional full extraction)
+from Antigravity's quota to DeepSeek (`deepseek-chat`).
+
+Usage examples:
+  # Single programme Gate-1 / full extract (prints compact JSON + token telemetry):
+  python3 /root/AGY/deepseek_worker.py \
+    --id w12345 --course "Energy Systems" --university "TU Example" \
+    --daad-url "https://www.daad.de/..." --mode gate1
+
+  # Batch-screen PENDING rows in Applications/<Field> (prints JSON list):
+  python3 /root/AGY/deepseek_worker.py --tab Energy --rows 57-61 --mode gate1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import requests
+from dotenv import load_dotenv
+
+from fetch_clean import fetch_url_clean
+
+ENV_PATH = Path("/root/AGY/.env")
+DEFAULT_SA_PATH = "/root/AGY/gsheets-sa.json"
+DEFAULT_SPREADSHEET_ID = "1gugFJeO5c1PEVdQYNR6OwFVNujtJkWS1i0szMvwnPDY"
+DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+
+DEFAULT_PROFILE_SUMMARY = (
+    "Iranian (non-EU) applying from Iran for Winter 2027/28. "
+    "B.Sc. Mechanical Engineering (Shahrekord Univ, 09/2014-09/2018): 141/148 credits, 14.16/20 (2.75 Bavarian at Nmin=10; 3.19 at uni-assist Iran Nmin=12). "
+    "M.Sc. Mechanical Engineering - Applied Design (IUT, 09/2018-11/2021): 32/36 credits, 14.53/20 (3.05 Bavarian). "
+    "English: TOEFL iBT 100/120 (5.0/6 C1). German: max A2, NO official German certificate. "
+    "Work: 2 yrs Mechanical Design Engineer + AI projects. "
+    "Hard Dealbreakers: €0 tuition only (semester contributions & uni-assist fees OK); NO GRE/GMAT; "
+    "NO mandatory interview or entrance exam; NO German cert; accepts Auflagen; Konkoor obtainable."
+)
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": (
+                "Fetch a DAAD, university HTML page, or PDF (in-memory pypdf) cleanly. "
+                "Use admissions_only=true for HTML pages unless you need full curriculum details."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Exact HTTP/HTTPS URL to fetch"},
+                    "admissions_only": {
+                        "type": "boolean",
+                        "description": "True to filter HTML to admission/fee/deadline/language lines (~5000 chars)",
+                    },
+                    "pdf_query": {
+                        "type": "string",
+                        "description": "Optional comma-separated keywords for filtering large PDFs",
+                    },
+                },
+                "required": ["url"],
+            },
+        },
+    }
+]
+
+
+def load_deepseek_key() -> str:
+    if ENV_PATH.exists():
+        load_dotenv(ENV_PATH)
+    key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("DEEPSEEK_API_KEY not found in /root/AGY/.env or environment.")
+    return key
+
+
+def _call_deepseek(
+    api_key: str,
+    messages: list[dict[str, Any]],
+    model: str = "deepseek-chat",
+    tools: list[dict[str, Any]] | None = None,
+    json_mode: bool = False,
+) -> dict[str, Any]:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+    }
+    if tools:
+        payload["tools"] = tools
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    resp = requests.post(DEEPSEEK_API_URL, headers=headers, json=payload, timeout=90)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def run_programme(
+    api_key: str,
+    prog_id: str,
+    course_name: str,
+    university: str,
+    daad_url: str,
+    mode: str = "gate1",
+    model: str = "deepseek-chat",
+    profile_summary: str = DEFAULT_PROFILE_SUMMARY,
+) -> dict[str, Any]:
+    """Run Zero-Trust Gate-1 or full extraction for one programme using DeepSeek."""
+    max_turns = 5 if mode == "gate1" else 8
+
+    system_prompt = (
+        "You are a strict Zero-Trust German University Admissions Auditor. "
+        "NEVER trust DAAD fields (tuition, language, deadlines, GPA) as ground truth—always verify on the official university website and/or Prüfungsordnung/Zulassungsordnung/Gebührensatzung PDFs using fetch_url.\n"
+        "RULES:\n"
+        "1. Check Gate 1 first: (a) active & open for targetIntake; (b) €0 tuition vs paid/weiterbildend/BW €1,500/TUM fees; "
+        "(c) no mandatory GRE/GMAT/exam/interview (check waivers!); (d) no German cert required; (e) GPA cutoff vs applicant (check exceptions!) and subject match (DO NOT early-exit on subject gaps if Auflagen/bridge courses are allowed).\n"
+        "2. VERIFIED EARLY EXIT: If an unbridgeable Gate-1 dealbreaker is officially confirmed with zero waiver/Auflagen rescue, STOP fetching immediately! Do NOT fetch enrollment/semester-fee/docs pages.\n"
+        "3. In 'gate1' mode: if Gate 1 passes (no dealbreaker found), return verdict='PASS_TO_DEEP' with the officialUrl and regulation links so a deeper worker completes Gate 2; if blocked, return verdict='2_EARLY_EXIT' with complete P..Z+AC fields (setting applicationPortal/requiredDocs/appFee to 'SKIPPED (disqualified)').\n"
+        "4. In 'extract' mode: complete Gate 2 as well if Gate 1 passes, returning verdict='3_REQS_EXTRACTED' or '2_EARLY_EXIT'.\n"
+        "5. Output ONLY a single valid JSON object with keys: "
+        "id, verdict ('2_EARLY_EXIT' | 'PASS_TO_DEEP' | '3_REQS_EXTRACTED'), earlyExitReason, "
+        "officialUrl, applicationPortal, deadlines, tuitionAndFee, minGpa, subjectPrereqs, languageReqs, "
+        "testsAndInterview, requiredDocs, appFee, specialNotes, admissionTerm, "
+        "visitedUrls (array), daadMismatches (array), suggestedAdmitScore (0-10 or null), suggestedFitScore (0-10 or null)."
+    )
+
+    user_prompt = (
+        f"Mode: {mode}\n"
+        f"Programme: id={prog_id} | courseName={course_name} | university={university}\n"
+        f"DAAD URL: {daad_url}\n\n"
+        f"Applicant Profile:\n{profile_summary}\n\n"
+        "Start by calling fetch_url on the DAAD URL (with links), then follow officialUrl and relevant regulation/fee links."
+    )
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    total_in = 0
+    total_out = 0
+    visited: list[str] = []
+
+    raw_content = ""
+    for turn in range(max_turns):
+        is_last = turn == max_turns - 1
+        if is_last:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "Tool budget reached. Do NOT call any more tools. Output ONLY the final valid JSON object now based on the evidence already fetched.",
+                }
+            )
+        data = _call_deepseek(
+            api_key,
+            messages,
+            model=model,
+            tools=None if is_last else TOOLS,
+            json_mode=is_last,
+        )
+        usage = data.get("usage") or {}
+        total_in += int(usage.get("prompt_tokens", 0) or 0)
+        total_out += int(usage.get("completion_tokens", 0) or 0)
+
+        choice = data["choices"][0]
+        msg = choice["message"]
+        messages.append(msg)
+
+        tool_calls = msg.get("tool_calls") or []
+        if not tool_calls:
+            raw_content = (msg.get("content") or "").strip()
+            if raw_content:
+                break
+            continue
+
+        for tc in tool_calls:
+            fn = tc.get("function", {})
+            args = json.loads(fn.get("arguments") or "{}")
+            url = args.get("url", "")
+            admissions_only = bool(args.get("admissions_only", True))
+            pdf_query = args.get("pdf_query")
+            if url and url not in visited:
+                visited.append(url)
+            out = fetch_url_clean(
+                url,
+                show_links=True,
+                max_chars=5000 if admissions_only else 12000,
+                pdf_query=pdf_query,
+                admissions_only=admissions_only,
+                use_cache=True,
+            )
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": out[:14000],
+                }
+            )
+
+    if not raw_content:
+        messages.append(
+            {
+                "role": "user",
+                "content": "Output ONLY the final valid JSON object now based on the fetched evidence.",
+            }
+        )
+        data = _call_deepseek(api_key, messages, model=model, tools=None, json_mode=True)
+        usage = data.get("usage") or {}
+        total_in += int(usage.get("prompt_tokens", 0) or 0)
+        total_out += int(usage.get("completion_tokens", 0) or 0)
+        raw_content = (data["choices"][0]["message"].get("content") or "").strip()
+
+    # Parse final JSON cleanly
+    cleaned = raw_content.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    try:
+        result = json.loads(cleaned)
+    except Exception:
+        result = {"id": prog_id, "verdict": "ERROR", "raw": raw_content[:1000]}
+
+    result.setdefault("id", prog_id)
+    if visited and not result.get("visitedUrls"):
+        result["visitedUrls"] = visited
+    result["tokens"] = f"In: {total_in / 1_000_000:.3f}M | Out: {total_out / 1_000_000:.4f}M"
+    result["model"] = f"external ({model})"
+    result["raw_tokens"] = {"input": total_in, "output": total_out}
+    result["updatedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return result
+
+
+def fetch_sheet_rows(spreadsheet_id: str, tab: str, start_row: int, end_row: int) -> list[tuple[int, list[str]]]:
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+
+    creds = service_account.Credentials.from_service_account_file(
+        DEFAULT_SA_PATH,
+        scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"],
+    )
+    svc = build("sheets", "v4", credentials=creds)
+    rng = f"{tab}!A{start_row}:K{end_row}"
+    resp = svc.spreadsheets().values().get(spreadsheetId=spreadsheet_id, range=rng).execute()
+    rows = resp.get("values", [])
+    return [(start_row + idx, r) for idx, r in enumerate(rows)]
+
+
+def parse_range_arg(spec: str) -> tuple[int, int]:
+    if "-" in spec:
+        a, b = spec.split("-", 1)
+        return int(a), int(b)
+    n = int(spec)
+    return n, n
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="DeepSeek external worker for DAAD evaluation")
+    p.add_argument("--id", help="Programme ID (e.g. w12345)")
+    p.add_argument("--course", default="", help="Course name")
+    p.add_argument("--university", default="", help="University name")
+    p.add_argument("--daad-url", default="", help="DAAD detail URL")
+    p.add_argument("--tab", help="Google Sheet tab name (batch mode)")
+    p.add_argument("--rows", help="Row or range in tab, e.g. 57-61")
+    p.add_argument("--spreadsheet-id", default=DEFAULT_SPREADSHEET_ID)
+    p.add_argument("--mode", choices=["gate1", "extract"], default="gate1")
+    p.add_argument("--model", default="deepseek-chat")
+    p.add_argument("--only-pending", action="store_true", help="Skip non-PENDING rows in batch mode")
+    args = p.parse_args()
+
+    api_key = load_deepseek_key()
+
+    if args.tab and args.rows:
+        s_row, e_row = parse_range_arg(args.rows)
+        items = fetch_sheet_rows(args.spreadsheet_id, args.tab, s_row, e_row)
+        results = []
+        tot_in = 0
+        tot_out = 0
+        for r_num, vals in items:
+            if len(vals) < 11:
+                continue
+            pid, cname, uni, _, _, _, _, _, _, link, status = vals[:11]
+            if args.only_pending and status != "PENDING":
+                continue
+            res = run_programme(api_key, pid, cname, uni, link, mode=args.mode, model=args.model)
+            res["row"] = r_num
+            tot_in += res["raw_tokens"]["input"]
+            tot_out += res["raw_tokens"]["output"]
+            results.append(res)
+        summary = {
+            "model": f"external ({args.model})",
+            "count": len(results),
+            "total_tokens": f"In: {tot_in / 1_000_000:.3f}M | Out: {tot_out / 1_000_000:.4f}M",
+            "results": results,
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return
+
+    if not (args.id and args.daad_url):
+        p.error("Provide either (--id and --daad-url) or (--tab and --rows).")
+
+    res = run_programme(
+        api_key,
+        args.id,
+        args.course,
+        args.university,
+        args.daad_url,
+        mode=args.mode,
+        model=args.model,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
