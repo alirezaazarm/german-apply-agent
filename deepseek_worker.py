@@ -107,7 +107,7 @@ def _call_deepseek(
         payload["tools"] = tools
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
-    resp = requests.post(DEEPSEEK_API_URL, headers=headers, json=payload, timeout=90)
+    resp = requests.post(DEEPSEEK_API_URL, headers=headers, json=payload, timeout=(10, 45))
     resp.raise_for_status()
     return resp.json()
 
@@ -124,7 +124,8 @@ def run_programme(
 ) -> dict[str, Any]:
     """Run Zero-Trust Gate-1 or full extraction for one programme using DeepSeek."""
     t_start = time.monotonic()
-    max_turns = 5 if mode == "gate1" else 8
+    max_turns = 5 if mode == "gate1" else 7
+    max_prog_seconds = 55.0 if mode == "gate1" else 75.0
 
     system_prompt = (
         "You are a strict Zero-Trust German University Admissions Auditor. "
@@ -161,12 +162,13 @@ def run_programme(
 
     raw_content = ""
     for turn in range(max_turns):
-        is_last = turn == max_turns - 1
+        time_exceeded = (time.monotonic() - t_start) >= max_prog_seconds
+        is_last = (turn == max_turns - 1) or time_exceeded
         if is_last:
             messages.append(
                 {
                     "role": "user",
-                    "content": "Tool budget reached. Do NOT call any more tools. Output ONLY the final valid JSON object now based on the evidence already fetched.",
+                    "content": "Time/tool budget reached. Do NOT call any more tools. Output ONLY the final valid JSON object now based on the evidence already fetched.",
                 }
             )
         data = _call_deepseek(
@@ -197,7 +199,16 @@ def run_programme(
             url = args.get("url", "")
             admissions_only = bool(args.get("admissions_only", True))
             pdf_query = args.get("pdf_query")
-            if url and url not in visited:
+            if url and url in visited:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "content": f"ALREADY_FETCHED: {url} was already fetched above. Do not loop; use the earlier output or fetch a different URL.",
+                    }
+                )
+                continue
+            if url:
                 visited.append(url)
             out = fetch_url_clean(
                 url,
@@ -314,7 +325,8 @@ def _write_live_row(svc, spreadsheet_id: str, tab: str, res: dict[str, Any]) -> 
         status = "DONE"
         last_step = "2_EARLY_EXIT"
         admit = 0
-        fit = res.get("suggestedFitScore") if res.get("suggestedFitScore") is not None else ""
+        fit_val = res.get("suggestedFitScore")
+        fit = int(fit_val) if isinstance(fit_val, (int, float)) else 1
         reasons = f"EARLY EXIT: {str(res.get('earlyExitReason') or '')[:350]}"
     elif verdict in ("3_REQS_EXTRACTED", "PASS_TO_DEEP"):
         status = "EXTRACTED"
@@ -371,6 +383,7 @@ def main() -> None:
     p.add_argument("--model", default="deepseek-chat")
     p.add_argument("--workers", type=int, default=10, help="Concurrent worker threads in batch mode (default 10)")
     p.add_argument("--only-pending", action="store_true", help="Skip non-PENDING rows in batch mode")
+    p.add_argument("--only-incomplete", action="store_true", help="Process PENDING, IN_PROGRESS, and ERROR rows (skip DONE/EXTRACTED)")
     p.add_argument("--live-sheet", action="store_true", help="Update Google Sheet in real time (IN_PROGRESS -> EXTRACTED/DONE as each worker finishes)")
     p.add_argument("--out", default=None, help="Optional file path to write JSON output cleanly")
     args = p.parse_args()
@@ -386,6 +399,8 @@ def main() -> None:
                 continue
             pid, cname, uni, _, _, _, _, _, _, link, status = vals[:11]
             if args.only_pending and status != "PENDING":
+                continue
+            if args.only_incomplete and status in ("DONE", "EXTRACTED"):
                 continue
             jobs.append((r_num, pid, cname, uni, link))
 
