@@ -46,10 +46,15 @@ This skill turns a Stage-0 DAAD programme list (`daad-search`) into a fully rese
    - `hardDealbreakers` (concise summary reflecting *this* applicant's actual constraints from onboarding—never assumed defaults).
 4. If required profile facts or preferences are missing, ask the user in one concise batch and save answers to `Applicant Profile`.
 
-### Step 3: Ask Batch Size & Concurrency Limit
+### Step 3: Ask Batch Size, Concurrency & Worker Model
 Ask the user:
 1. **How many programmes to process?** (All remaining `PENDING` / `PARTIAL` / `NEEDS_USER_INPUT`, a specific count `N`, or retry `ERROR` rows).
-2. **Max concurrent subagents?** (e.g., `5` or `10`).
+2. **Max concurrent workers?** (e.g., `5` or `10`).
+3. **Which worker model/backend to use?**
+   - `deepseek-chat` (external via `deepseek_worker.py` + `DEEPSEEK_API_KEY` in `.env` — very low cost, does not consume Antigravity quota, supports `--live-sheet`)
+   - `flash` (Antigravity `invoke_subagent` `Model: "flash"` — strong extraction, subject to 5h quota)
+   - `flash_lite` (Antigravity `invoke_subagent` `Model: "flash_lite"` — lightweight Gate-1 screening)
+   *(Tip: You can also combine them, e.g., `deepseek-chat` or `flash_lite` for Gate-1 screening, then `flash` or `coordinator` for complex `PASS_TO_DEEP` / ambiguous PDFs.)*
 
 ## Accuracy-First Principle
 
@@ -60,9 +65,9 @@ Ask the user:
 2. **Build In-Memory State/University Fact Cache (Zero Extra Tokens):** Scan already-`DONE` rows in `Results` (and `Logs`) for verified university-wide or state-wide facts (e.g., Baden-Württemberg non-EU €1,500/semester tuition, a specific university's verified portal/tuition/fee policy). Pass these cached facts to workers as *leads to confirm on the programme's official page* (never blindly reject from stale DAAD text alone—always confirm on the official university page, because DAAD can be inaccurate, e.g., listing `"Cost-covering tuition fees"` on a €0 public programme or missing a discontinued notice).
 3. For any `PARTIAL` row, pass its existing `Logs` checkpoint (`visitedUrls`, `rawExtractsJson`, `lastStep`) so the worker resumes instead of restarting.
 4. Mark queued items `IN_PROGRESS` in `Results` and `Logs`.
-5. **External Cheap-Model Pre-Screening & Subagent Dispatch:**
-   - **Optional External Worker (`deepseek_worker.py`):** When `DEEPSEEK_API_KEY` is configured in `/root/AGY/.env`, run `python3 /root/AGY/deepseek_worker.py --tab <Field> --rows <start>-<end> --only-pending --mode gate1` (or `--mode extract`) to offload Gate-1 dealbreaker screening to `external (deepseek-chat)` at minimal cost and zero Antigravity quota usage. Rows confirmed as `2_EARLY_EXIT` with official university citations can be saved directly (`model = "external (deepseek-chat)"`, `tokens` from JSON output); rows returning `PASS_TO_DEEP` or ambiguous PDFs are escalated to `flash` (or `coordinator`).
-   - **Native Subagents (`invoke_subagent`):** Use `TypeName: "self"` and `Model: "flash"` (or `"flash_lite"` for trivial Gate-1 checks; never `"research"`, because `research` has no network access; escalate complex regulations to the primary model).
+5. **Configurable Worker Dispatch (External or Native Subagent):**
+   - **If `deepseek-chat` is selected** (when `DEEPSEEK_API_KEY` is configured in `/root/AGY/.env`): run `python3 /root/AGY/deepseek_worker.py --tab <Field> --rows <start>-<end> --only-pending --mode <gate1|extract> --workers <N> --live-sheet` to offload Gate-1 screening or full extraction at minimal cost and zero Antigravity quota usage (updating `IN_PROGRESS` -> `DONE`/`EXTRACTED` in real time). Rows confirmed as `2_EARLY_EXIT` with official university citations are saved directly (`model = "external (deepseek-chat)"`, `tokens` & `evalTime` from JSON output); rows returning `PASS_TO_DEEP` or ambiguous PDFs are escalated to `flash` or `coordinator`.
+   - **If `flash` or `flash_lite` is selected (`invoke_subagent`):** Use `TypeName: "self"` and the chosen `Model: "flash"` or `Model: "flash_lite"` (never `"research"`, because `"research"` has no network access; escalate complex regulations to the primary model).
    - Assign **1 `id` per subagent** (or **batch 2–3 rows from the same university** into one worker when sharing portal/fee/statute lookups) with: the row's DAAD info (`link`, `officialUrl`, `admissionTerm`, `tuitionFees`), any relevant State/Uni cached facts, any prior `Logs` checkpoint, and a compact read-only summary of *this* applicant's `Applicant Profile` (including `hardDealbreakers`, `conditionalAdmissionPreference`, and `bscCourseList`).
 6. **Worker Subagent Instructions (Two-Gate + Verified Early Exit):**
    - **Fetcher Tool:** Use `python3 /root/AGY/fetch_clean.py --admissions-only --links <url1> [<url2> ...]` via `run_command` for HTML pages (keeps ~5,000 chars of admission/fee/deadline/language lines + top 12 links and uses `/tmp/fc_cache` 6h HTTP cache; drop `--admissions-only` only when full curriculum text is needed). For PDFs, `pypdf` extracts in-memory (if `OMITTED_PAGES` appears on a large PDF, re-run with `--pdf-query`; only if `PDF_SAVED: /tmp/fc_*.pdf` appears for scanned PDFs, read with `read_file` and `rm -f` immediately after).

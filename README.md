@@ -65,5 +65,5 @@ python3 token_stats.py <conversation_id> [--start-step N --end-step M] --json
 MCP server exposing Google Drive operations (`list_files`, `search_files`, `read_document`, `download_file`, `upload_file`, `create_google_doc`, `create_folder`).
 
 ## Skills
-- `skills/daad-search/SKILL.md`: End-to-end DAAD search workflow and filter caveats (including bilingual DAAD listings).
-- `skills/daad-evaluate/SKILL.md`: Zero-trust multi-agent evaluation workflow, `Logs` & `INSIGHTS` updates, 0–10 × 0–10 = 0–100 scoring, and per-row `tokens`/`model` telemetry.
+- `skills/daad-search/SKILL.md`: End-to-end DAAD search workflow and filter caveats (including bilingual DAAD listings and 32-col `A:AF` schema).
+- `skills/daad-evaluate/SKILL.md`: Zero-trust multi-agent evaluation workflow with configurable worker model (`deepseek-chat` external, `flash`, or `flash_lite`), real-time `--live-sheet` status updates, `Logs` & `INSIGHTS` updates, 0–10 × 0–10 = 0–100 scoring, and per-row `tokens`/`model`/`evalTime` telemetry.
