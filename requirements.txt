@@ -1,0 +1,14 @@
+# Python dependencies for DAAD Search, Fetcher, and Google Drive/Sheets integration
+# Install globally or in venv:
+#   pip install -r requirements.txt
+# (On Debian/Ubuntu PEP 668 systems: pip install --break-system-packages -r requirements.txt)
+#
+# Also note external CLI/MCP tooling used on this server:
+#   - uv / uvx (runs `mcp-google-sheets` and `gdrive_mcp.py` with `mcp<2`)
+
+requests>=2.34.2
+pypdf>=7.2.0
+google-api-python-client>=2.202.0
+google-auth>=2.63.1
+google-auth-httplib2>=0.4.4
+mcp>=1.0.0,<2

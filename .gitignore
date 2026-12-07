@@ -1,0 +1,20 @@
+# Secrets & credentials
+gsheets-sa.json
+*-sa.json
+*credentials*.json
+*secret*
+.env
+.env.*
+*.pem
+*.key
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local downloads / temp
+drive_downloads/
+.DS_Store

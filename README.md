@@ -1,1 +1,61 @@
-# german-apply-agent
+# German Apply Agent
+
+Automated pipeline for discovering, auditing, and scoring German university study programmes (DAAD / Hochschulkompass + official university websites, *Prüfungsordnungen*, *Zulassungsordnungen*, and *Gebührensatzungen*) with Google Sheets & Google Drive integration.
+
+## Repository Structure
+
+```text
+.
+├── daad_search.py              # Search DAAD API & populate/update the Applications Google Sheet (31-col A:AE schema)
+├── fetch_clean.py              # Lightweight HTML & in-memory PDF (pypdf) extractor for university & DAAD pages
+├── token_stats.py              # Parse Antigravity transcript logs for per-programme & coordinator token telemetry (M tokens)
+├── gdrive_mcp.py               # FastMCP server for Google Drive (Docs, PDFs, Sheets, file upload/download)
+├── requirements.txt            # Python dependencies
+└── skills/
+    ├── daad-search/
+    │   └── SKILL.md            # Skill instructions for DAAD programme search & sheet setup
+    └── daad-evaluate/
+        └── SKILL.md            # Skill instructions for zero-trust programme evaluation, scoring & token tracking
+```
+
+## Setup
+
+1. Install Python dependencies:
+   ```bash
+   pip install -r requirements.txt
+   # On Debian/Ubuntu PEP 668 environments:
+   # pip install --break-system-packages -r requirements.txt
+   ```
+2. Place your Google Service Account JSON key at `/root/AGY/gsheets-sa.json` (gitignored; never commit credentials).
+3. Share your target Google Sheet / Drive folder with the service account email.
+
+## Key Scripts
+
+### 1. `daad_search.py`
+Searches the DAAD All Degree Programmes API and writes deduplicated results to a tab in the `Applications` Google Sheet using the 31-column (`A:AE`) schema with live `overallScore` formulas, filters, and conditional formatting.
+- Excludes `"part time degree programmes for professionals"` (*weiterbildende* / paid executive tracks) by default; pass `--include-professional` to include them.
+- Supports `--master`, `--bachelor`, `--english`, `--german`, `--no-tuition`, `--winter`, `--summer`, `--university`, `--uas`, `--limit`, `--dry-run`, etc.
+
+Example:
+```bash
+python3 daad_search.py "energy" --master --english --no-tuition --winter --tab "Energy"
+```
+
+### 2. `fetch_clean.py`
+Extracts clean main-body text, relevant admission/regulation links, DAAD fee/detail blocks, and keyword-filtered text from large German *Prüfungsordnung* / *Zulassungsordnung* PDFs:
+```bash
+python3 fetch_clean.py "https://example.edu/admission" --links --max-chars 14000
+```
+
+### 3. `token_stats.py`
+Computes exact input/output token usage (in millions) and human-readable model labels (`flash (gemini-4-hydrogen-tiered-high)`, `coordinator (gemini-4-hydrogen-medium)`) from Antigravity conversation transcripts for columns `AD:AE` and sheet `INSIGHTS`:
+```bash
+python3 token_stats.py <conversation_id> [--start-step N --end-step M] --json
+```
+
+### 4. `gdrive_mcp.py`
+MCP server exposing Google Drive operations (`list_files`, `search_files`, `read_document`, `download_file`, `upload_file`, `create_google_doc`, `create_folder`).
+
+## Skills
+- `skills/daad-search/SKILL.md`: End-to-end DAAD search workflow and filter caveats (including bilingual DAAD listings).
+- `skills/daad-evaluate/SKILL.md`: Zero-trust multi-agent evaluation workflow, `Logs` & `INSIGHTS` updates, 0–10 × 0–10 = 0–100 scoring, and per-row `tokens`/`model` telemetry.
