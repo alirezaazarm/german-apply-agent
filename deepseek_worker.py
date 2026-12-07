@@ -19,9 +19,11 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -120,6 +122,7 @@ def run_programme(
     profile_summary: str = DEFAULT_PROFILE_SUMMARY,
 ) -> dict[str, Any]:
     """Run Zero-Trust Gate-1 or full extraction for one programme using DeepSeek."""
+    t_start = time.monotonic()
     max_turns = 5 if mode == "gate1" else 8
 
     system_prompt = (
@@ -224,20 +227,45 @@ def run_programme(
         total_out += int(usage.get("completion_tokens", 0) or 0)
         raw_content = (data["choices"][0]["message"].get("content") or "").strip()
 
-    # Parse final JSON cleanly
-    cleaned = raw_content.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-    try:
-        result = json.loads(cleaned)
-    except Exception:
-        result = {"id": prog_id, "verdict": "ERROR", "raw": raw_content[:1000]}
+    # Parse final JSON cleanly; if model stopped early with prose, run 1 json_mode conversion turn
+    def _try_parse(txt: str) -> dict[str, Any] | None:
+        cleaned = txt.strip()
+        if cleaned.startswith("```"):
+            cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        try:
+            obj = json.loads(cleaned)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
 
+    result = _try_parse(raw_content)
+    if result is None:
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "Convert your findings above into ONLY a single valid JSON object matching the schema: "
+                    "id, verdict, earlyExitReason, officialUrl, applicationPortal, deadlines, tuitionAndFee, minGpa, "
+                    "subjectPrereqs, languageReqs, testsAndInterview, requiredDocs, appFee, specialNotes, admissionTerm, "
+                    "visitedUrls, daadMismatches, suggestedAdmitScore, suggestedFitScore."
+                ),
+            }
+        )
+        data = _call_deepseek(api_key, messages, model=model, tools=None, json_mode=True)
+        usage = data.get("usage") or {}
+        total_in += int(usage.get("prompt_tokens", 0) or 0)
+        total_out += int(usage.get("completion_tokens", 0) or 0)
+        raw_content = (data["choices"][0]["message"].get("content") or "").strip()
+        result = _try_parse(raw_content) or {"id": prog_id, "verdict": "ERROR", "raw": raw_content[:1000]}
+
+    elapsed = round(time.monotonic() - t_start, 2)
     result.setdefault("id", prog_id)
     if visited and not result.get("visitedUrls"):
         result["visitedUrls"] = visited
     result["tokens"] = f"In: {total_in / 1_000_000:.3f}M | Out: {total_out / 1_000_000:.4f}M"
     result["model"] = f"external ({model})"
+    result["evalTime"] = f"{elapsed:.1f}s"
+    result["durationSec"] = elapsed
     result["raw_tokens"] = {"input": total_in, "output": total_out}
     result["updatedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return result
@@ -277,7 +305,9 @@ def main() -> None:
     p.add_argument("--spreadsheet-id", default=DEFAULT_SPREADSHEET_ID)
     p.add_argument("--mode", choices=["gate1", "extract"], default="gate1")
     p.add_argument("--model", default="deepseek-chat")
+    p.add_argument("--workers", type=int, default=10, help="Concurrent worker threads in batch mode (default 10)")
     p.add_argument("--only-pending", action="store_true", help="Skip non-PENDING rows in batch mode")
+    p.add_argument("--out", default=None, help="Optional file path to write JSON output cleanly")
     args = p.parse_args()
 
     api_key = load_deepseek_key()
@@ -285,27 +315,60 @@ def main() -> None:
     if args.tab and args.rows:
         s_row, e_row = parse_range_arg(args.rows)
         items = fetch_sheet_rows(args.spreadsheet_id, args.tab, s_row, e_row)
-        results = []
-        tot_in = 0
-        tot_out = 0
+        jobs = []
         for r_num, vals in items:
             if len(vals) < 11:
                 continue
             pid, cname, uni, _, _, _, _, _, _, link, status = vals[:11]
             if args.only_pending and status != "PENDING":
                 continue
-            res = run_programme(api_key, pid, cname, uni, link, mode=args.mode, model=args.model)
+            jobs.append((r_num, pid, cname, uni, link))
+
+        t_wall_start = time.monotonic()
+
+        def _work(job: tuple[int, str, str, str, str]) -> dict[str, Any]:
+            r_num, pid, cname, uni, link = job
+            t0 = time.monotonic()
+            try:
+                res = run_programme(api_key, pid, cname, uni, link, mode=args.mode, model=args.model)
+            except Exception as exc:
+                el = round(time.monotonic() - t0, 2)
+                res = {
+                    "id": pid,
+                    "verdict": "ERROR",
+                    "error": str(exc),
+                    "tokens": "In: 0.000M | Out: 0.0000M",
+                    "model": f"external ({args.model})",
+                    "evalTime": f"{el:.1f}s",
+                    "durationSec": el,
+                    "raw_tokens": {"input": 0, "output": 0},
+                    "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
             res["row"] = r_num
-            tot_in += res["raw_tokens"]["input"]
-            tot_out += res["raw_tokens"]["output"]
-            results.append(res)
+            return res
+
+        results: list[dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            results = list(pool.map(_work, jobs))
+        results.sort(key=lambda x: x.get("row", 0))
+
+        wall_sec = round(time.monotonic() - t_wall_start, 2)
+        tot_in = sum(r["raw_tokens"]["input"] for r in results)
+        tot_out = sum(r["raw_tokens"]["output"] for r in results)
+        tot_dur = round(sum(r.get("durationSec", 0.0) for r in results), 2)
         summary = {
             "model": f"external ({args.model})",
             "count": len(results),
+            "wall_time": f"{wall_sec:.1f}s",
+            "sum_eval_time": f"{tot_dur:.1f}s",
             "total_tokens": f"In: {tot_in / 1_000_000:.3f}M | Out: {tot_out / 1_000_000:.4f}M",
             "results": results,
         }
-        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        out_str = json.dumps(summary, ensure_ascii=False, indent=2)
+        if args.out:
+            Path(args.out).write_text(out_str, encoding="utf-8")
+        else:
+            print(out_str)
         return
 
     if not (args.id and args.daad_url):

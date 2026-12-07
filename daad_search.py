@@ -321,17 +321,17 @@ def write_to_sheets(columns, data_rows, spreadsheet_id, sheet_name, sa_path, ove
             "status", "admissionScore", "fitScore", "overallScore", "scoreReasons",
             "officialUrl", "applicationPortal", "deadlines", "tuitionAndFee", "minGpa", "subjectPrereqs", "languageReqs",
             "testsAndInterview", "requiredDocs", "appFee", "specialNotes", "lastStep", "updatedAt", "admissionTerm",
-            "tokens", "model",
+            "tokens", "model", "evalTime",
         ]
         enriched_rows = []
         for idx, r in enumerate(data_rows, start=2):
             # r has 11 items: id..link (0..9), officialUrl (10)
-            row_31 = (
+            row_32 = (
                 list(r[0:10])
                 + ["PENDING", "", "", f'=IF(OR(ISBLANK(L{idx}),ISBLANK(M{idx})),"",L{idx}*M{idx})', ""]
-                + [r[10] if len(r) > 10 else "", "", "", "", "", "", "", "", "", "", "", "0_FETCHED", now_iso, "", "", ""]
+                + [r[10] if len(r) > 10 else "", "", "", "", "", "", "", "", "", "", "", "0_FETCHED", now_iso, "", "", "", ""]
             )
-            enriched_rows.append(row_31)
+            enriched_rows.append(row_32)
 
         if dry_run:
             print(f"[dry-run] Would write {len(enriched_rows)} programs (overwrite={overwrite}) into '{sheet_name}'.")
@@ -346,7 +346,7 @@ def write_to_sheets(columns, data_rows, spreadsheet_id, sheet_name, sa_path, ove
             valueInputOption="USER_ENTERED",
             body={"values": rows}
         ).execute()
-        print(f"✓ Written {len(enriched_rows)} programs (+ header) into tab '{sheet_name}' (31-col schema).")
+        print(f"✓ Written {len(enriched_rows)} programs (+ header) into tab '{sheet_name}' (32-col schema).")
 
         sheet_id = existing_sheets[sheet_name]
         n_rows = len(rows)
@@ -355,8 +355,8 @@ def write_to_sheets(columns, data_rows, spreadsheet_id, sheet_name, sa_path, ove
 
         format_reqs = [
             {"updateSheetProperties": {"properties": {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}}, "fields": "gridProperties.frozenRowCount"}},
-            {"repeatCell": {"range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 0, "endColumnIndex": 31}, "cell": {"userEnteredFormat": {"textFormat": {"bold": True}, "backgroundColor": rgb(232, 238, 245)}}, "fields": "userEnteredFormat(textFormat.bold,backgroundColor)"}},
-            {"setBasicFilter": {"filter": {"range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": n_rows, "startColumnIndex": 0, "endColumnIndex": 31}}}},
+            {"repeatCell": {"range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 0, "endColumnIndex": 32}, "cell": {"userEnteredFormat": {"textFormat": {"bold": True}, "backgroundColor": rgb(232, 238, 245)}}, "fields": "userEnteredFormat(textFormat.bold,backgroundColor)"}},
+            {"setBasicFilter": {"filter": {"range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": n_rows, "startColumnIndex": 0, "endColumnIndex": 32}}}},
             {"addConditionalFormatRule": {"rule": {"ranges": [{"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": n_rows, "startColumnIndex": 10, "endColumnIndex": 11}], "booleanRule": {"condition": {"type": "TEXT_EQ", "values": [{"userEnteredValue": "DONE"}]}, "format": {"backgroundColor": rgb(217, 234, 211)}}}, "index": 0}},
             {"addConditionalFormatRule": {"rule": {"ranges": [{"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": n_rows, "startColumnIndex": 10, "endColumnIndex": 11}], "booleanRule": {"condition": {"type": "TEXT_EQ", "values": [{"userEnteredValue": "IN_PROGRESS"}]}, "format": {"backgroundColor": rgb(207, 226, 243)}}}, "index": 1}},
             {"addConditionalFormatRule": {"rule": {"ranges": [{"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": n_rows, "startColumnIndex": 10, "endColumnIndex": 11}], "booleanRule": {"condition": {"type": "TEXT_EQ", "values": [{"userEnteredValue": "PENDING"}]}, "format": {"backgroundColor": rgb(255, 242, 204)}}}, "index": 2}},

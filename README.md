@@ -6,7 +6,7 @@ Automated pipeline for discovering, auditing, and scoring German university stud
 
 ```text
 .
-├── daad_search.py              # Search DAAD API & populate/update the Applications Google Sheet (31-col A:AE schema)
+├── daad_search.py              # Search DAAD API & populate/update the Applications Google Sheet (32-col A:AF schema)
 ├── fetch_clean.py              # Lightweight HTML & in-memory PDF (pypdf) extractor (--admissions-only + /tmp/fc_cache)
 ├── deepseek_worker.py          # External DeepSeek worker for low-cost Gate-1 screening & extraction (reads .env)
 ├── token_stats.py              # Parse Antigravity transcript logs for per-programme & coordinator token telemetry (M tokens)
@@ -50,13 +50,13 @@ python3 fetch_clean.py "https://example.edu/admission" --admissions-only --links
 ```
 
 ### 3. `deepseek_worker.py`
-Offloads Gate-1 dealbreaker screening (or full extraction) to DeepSeek (`deepseek-chat` via `DEEPSEEK_API_KEY` in `.env`) using `fetch_clean.py` function calling and outputs compact JSON + exact token telemetry:
+Offloads Gate-1 dealbreaker screening (or full extraction) to DeepSeek (`deepseek-chat` via `DEEPSEEK_API_KEY` in `.env`) using `fetch_clean.py` function calling with concurrent threads (`--workers 10`) and outputs compact JSON + exact token & `evalTime` telemetry:
 ```bash
-python3 deepseek_worker.py --tab Energy --rows 57-61 --only-pending --mode gate1
+python3 deepseek_worker.py --tab Energy --rows 57-66 --only-pending --mode extract --workers 10
 ```
 
 ### 4. `token_stats.py`
-Computes exact input/output token usage (in millions) and human-readable model labels (`flash (gemini-4-hydrogen-tiered-high)`, `coordinator (gemini-4-hydrogen-medium)`) from Antigravity conversation transcripts for columns `AD:AE` and sheet `INSIGHTS`:
+Computes exact input/output token usage (in millions), human-readable model labels (`flash (gemini-4-hydrogen-tiered-high)`, `coordinator (gemini-4-hydrogen-medium)`), and `evalTime` duration from Antigravity conversation transcripts for columns `AD:AF` and sheet `INSIGHTS`:
 ```bash
 python3 token_stats.py <conversation_id> [--start-step N --end-step M] --json
 ```

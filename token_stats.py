@@ -2,6 +2,7 @@
 """Compute exact model and token usage (in millions) from Antigravity transcript.jsonl logs."""
 
 import argparse
+from datetime import datetime
 import json
 import pathlib
 import sys
@@ -30,6 +31,8 @@ def get_transcript_stats(conv_id: str, start_step: int = 0, end_step: int | None
     cache_tok = 0
     out_tok = 0
     steps = 0
+    first_ts = None
+    last_ts = None
 
     for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
         if not line.strip():
@@ -38,6 +41,16 @@ def get_transcript_stats(conv_id: str, start_step: int = 0, end_step: int | None
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
+        ts_str = obj.get("created_at")
+        if ts_str:
+            try:
+                ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                if first_ts is None or ts < first_ts:
+                    first_ts = ts
+                if last_ts is None or ts > last_ts:
+                    last_ts = ts
+            except ValueError:
+                pass
         if obj.get("type") != "PLANNER_RESPONSE":
             continue
         s_idx = obj.get("step_index", 0)
@@ -55,6 +68,8 @@ def get_transcript_stats(conv_id: str, start_step: int = 0, end_step: int | None
         cache_tok += int(obj.get("cache_read_tokens") or 0)
         out_tok += int(obj.get("output_tokens") or 0)
 
+    dur_sec = round((last_ts - first_ts).total_seconds(), 1) if first_ts and last_ts else 0.0
+
     return {
         "convId": conv_id,
         "model": ", ".join(models) if models else "unknown",
@@ -65,6 +80,8 @@ def get_transcript_stats(conv_id: str, start_step: int = 0, end_step: int | None
         "input_M": round(in_tok / 1_000_000, 4),
         "cache_M": round(cache_tok / 1_000_000, 4),
         "output_M": round(out_tok / 1_000_000, 4),
+        "durationSec": dur_sec,
+        "evalTime": f"{dur_sec:.1f}s",
         "formatted": f"In: {in_tok/1_000_000:.3f}M | Out: {out_tok/1_000_000:.4f}M",
     }
 

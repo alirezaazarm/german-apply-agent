@@ -135,7 +135,7 @@ def parse_daad_summary(raw_html):
 
 
 def extract_pdf_text(content_bytes, url, max_chars=14000, pdf_query=None):
-    """Extract clean PDF text in-memory; for large PDFs, filter to relevant pages."""
+    """Extract clean PDF text in-memory; for large PDFs, filter to relevant pages. Returns text string."""
     if PdfReader is not None:
         try:
             reader = PdfReader(io.BytesIO(content_bytes))
@@ -149,9 +149,7 @@ def extract_pdf_text(content_bytes, url, max_chars=14000, pdf_query=None):
             if pages:
                 full = "\n\n".join(f"[Page {idx}]\n{txt}" for idx, txt in pages)
                 if len(full) <= max_chars and not pdf_query:
-                    print(f"PDF_EXTRACTED ({len(reader.pages)} pages, full text):")
-                    print(full)
-                    return
+                    return f"PDF_EXTRACTED ({len(reader.pages)} pages, full text):\n{full}"
 
                 terms = tuple(q.strip().lower() for q in pdf_query.split(",") if q.strip()) if pdf_query else PDF_KEY_TERMS
                 scored = []
@@ -163,31 +161,32 @@ def extract_pdf_text(content_bytes, url, max_chars=14000, pdf_query=None):
                 scored.sort(key=lambda x: (-x[0], x[1]))
 
                 selected = []
-                skipped_pages = []
                 used = 0
                 pdf_cap = max(max_chars, 28000)
                 for _, idx, txt in scored:
                     block = f"[Page {idx}]\n{txt}"
                     if used + len(block) > pdf_cap and selected:
-                        skipped_pages.append(idx)
                         continue
                     selected.append((idx, block))
                     used += len(block) + 2
                 selected.sort(key=lambda x: x[0])
                 omitted = sorted(set(idx for idx, _ in pages) - set(idx for idx, _ in selected))
                 note = f"; OMITTED_PAGES={omitted} (re-run with --pdf-query if needed)" if omitted else ""
-                print(f"PDF_EXTRACTED ({len(reader.pages)} pages; showing {len(selected)} key pages{note}):")
-                print("\n\n".join(b for _, b in selected))
-                return
+                body = "\n\n".join(b for _, b in selected)
+                return f"PDF_EXTRACTED ({len(reader.pages)} pages; showing {len(selected)} key pages{note}):\n{body}"
         except Exception as exc:
-            print(f"PDF_TEXT_EXTRACT_WARN: {exc}")
+            warn = f"PDF_TEXT_EXTRACT_WARN: {exc}\n"
+        else:
+            warn = ""
+    else:
+        warn = ""
 
     # Fallback: save to /tmp only when text extraction yielded nothing (e.g. scanned PDF)
     h = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
     path = f"/tmp/fc_{h}.pdf"
     with open(path, "wb") as f:
         f.write(content_bytes)
-    print(f"PDF_SAVED: {path} ({len(content_bytes)} bytes) -> read with read_file and rm -f after reading.")
+    return f"{warn}PDF_SAVED: {path} ({len(content_bytes)} bytes) -> read with read_file and rm -f after reading."
 
 
 def score_link(label, href):
@@ -277,11 +276,7 @@ def fetch_url_clean(url, show_links=False, max_chars=14000, pdf_query=None, admi
         return "\n".join(buf)
 
     if "application/pdf" in ctype or (final_url.lower().split("?")[0].endswith(".pdf") and content_bytes[:4] == b"%PDF"):
-        out_io = io.StringIO()
-        import contextlib
-        with contextlib.redirect_stdout(out_io):
-            extract_pdf_text(content_bytes, final_url, max_chars=max_chars, pdf_query=pdf_query)
-        buf.append(out_io.getvalue().rstrip())
+        buf.append(extract_pdf_text(content_bytes, final_url, max_chars=max_chars, pdf_query=pdf_query).rstrip())
         buf.append("")
         return "\n".join(buf)
 

@@ -15,7 +15,7 @@ This skill turns a Stage-0 DAAD programme list (`daad-search`) into a fully rese
    - `Shared Docs/`: Common documents across all fields (`Applicant Profile` Google Sheet, `CV` Google Doc, Bachelor/Master Transcripts, TOEFL/IELTS, etc.).
    - `SOP's/`: Field-specific `SOP` Google Docs (e.g., `Robotics`).
    - **`Applications`** (Single Master Google Spreadsheet in root):
-     - **One tab per field/keyword** (e.g., `Robotics`, `Mechatronics`, `Automation`) with the exact **31-column schema (`A:AE`)**: *DAAD Base* `id..link`, *Status & Scores* `status, admissionScore, fitScore, overallScore, scoreReasons`, *Extracted Details* `officialUrl..specialNotes`, *Checkpoints* `lastStep, updatedAt, admissionTerm`, *Telemetry* `tokens` (In/Out in millions, e.g. `In: 0.420M | Out: 0.0120M`), `model`.
+     - **One tab per field/keyword** (e.g., `Robotics`, `Mechatronics`, `Automation`) with the exact **32-column schema (`A:AF`)**: *DAAD Base* `id..link`, *Status & Scores* `status, admissionScore, fitScore, overallScore, scoreReasons`, *Extracted Details* `officialUrl..specialNotes`, *Checkpoints* `lastStep, updatedAt, admissionTerm`, *Telemetry* `tokens` (In/Out in millions, e.g. `In: 0.420M | Out: 0.0120M`), `model`, `evalTime` (evaluation duration in seconds, e.g. `14.2s`).
      - **Bottom-of-Tab `Insights`:** Instead of separate `Insights` tabs, append the compact zero-overlap `=== INSIGHTS (<Field>) ===` synthesis block directly below that field's table (leaving 1–2 blank rows after the last programme row).
      - **One Unified `Logs` Tab:** `id`, `field`, `status`, `lastStep`, `visitedUrls`, `rawExtractsJson`, `pendingQuestions`, `errorDetail`, `updatedAt`.
      - **Cross-Tab Deduplication:** Programmes already present in another field tab of `Applications` are excluded by `daad_search.py` and never duplicated.
@@ -32,7 +32,7 @@ This skill turns a Stage-0 DAAD programme list (`daad-search`) into a fully rese
 1. Call `google-drive:list_files` on the root Drive folder to locate `Shared Docs/`, `SOP's/`, and the master `Applications` spreadsheet.
 2. Ask the user which field tab (`<Field>`) in `Applications` to evaluate (or whether to run Stage 0 `daad-search` first to create/append newly discovered cross-tab-deduplicated programmes).
 3. Inspect the target `<Field>` tab (`google-sheets:get_sheet_data`):
-   - Ensure `<Field>` has all required 31 headers (`A:AE`, including `overallScore` formula `=IF(OR(ISBLANK(L<r>),ISBLANK(M<r>)),"",L<r>*M<r>)` and `tokens`, `model`) without disturbing existing rows/columns.
+   - Ensure `<Field>` has all required 32 headers (`A:AF`, including `overallScore` formula `=IF(OR(ISBLANK(L<r>),ISBLANK(M<r>)),"",L<r>*M<r>)` and `tokens`, `model`, `evalTime`) without disturbing existing rows/columns.
    - Ensure `<Field>` has a `Basic Filter` across the table and **soft pastel Conditional Formatting** (`batch_update`) for `status` (`DONE` green, `IN_PROGRESS` blue, `PENDING` yellow, `ERROR`/`NEEDS_USER_INPUT` red), score columns (`0` pastel red, mid pastel yellow, high pastel green), and red-flag cells (`EARLY EXIT`/`HARD FAIL`/`DEALBREAKER`/paid non-EU tuition in soft red/peach).
    - Ensure the unified `Logs` tab exists, creating it if absent.
 4. Summarize current counts in `<Field>`: `DONE`, `PENDING`, `PARTIAL`, `NEEDS_USER_INPUT`, `ERROR`, and `IN_PROGRESS`.
@@ -80,7 +80,7 @@ Ask the user:
    - **Output Rule:** Return **ONLY** a single compact valid JSON object in your final response (no markdown essays or extra prose, to minimize output tokens; do **not** call `send_message`, and **never** write to Google Sheets or Drive). Include an optional `insights` array (0–2 concise `{type, detail}` items, zero extra fetches) **only** for non-redundant signals not already clear from a single `Results` row: `DAAD_MISMATCH` (where DAAD contradicted the official university site) or `DOC_LEVERAGE` (whether M.Sc./CV/SOP/Work Exp actually helped or was legally ignored).
 7. **Single-Writer Coordinator Loop:**
    - As each subagent finishes (reactive wakeup), immediately launch the next queued `id` so up to `max_concurrency` workers remain active.
-   - Write the worker's extracted fields, status (`EXTRACTED`, `NEEDS_USER_INPUT`, `PARTIAL`, or `ERROR`), and telemetry (`tokens` in millions `In: X.XXXM | Out: Y.YYYYM` and `model` retrieved via `python3 /root/AGY/token_stats.py <subagent_conv_id>`) into `<Field>` (`AD:AE`) and `Logs` matched strictly by `id` via `update_cells`, and retain `insights` signals for the bottom-of-tab `Insights` block.
+   - Write the worker's extracted fields, status (`EXTRACTED`, `NEEDS_USER_INPUT`, `PARTIAL`, or `ERROR`), and telemetry (`tokens` in millions `In: X.XXXM | Out: Y.YYYYM`, `model`, and `evalTime` in seconds retrieved via `python3 /root/AGY/token_stats.py <subagent_conv_id>` or `deepseek_worker.py`) into `<Field>` (`AD:AF`) and `Logs` matched strictly by `id` via `update_cells`, and retain `insights` signals for the bottom-of-tab `Insights` block.
 
 ### Step 5: Resolve Missing User Inputs (If Any)
 If any processed programmes returned `NEEDS_USER_INPUT`:
