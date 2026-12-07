@@ -23,6 +23,7 @@ import concurrent.futures
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -286,6 +287,69 @@ def fetch_sheet_rows(spreadsheet_id: str, tab: str, start_row: int, end_row: int
     return [(start_row + idx, r) for idx, r in enumerate(rows)]
 
 
+def _get_write_service():
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+
+    creds = service_account.Credentials.from_service_account_file(
+        DEFAULT_SA_PATH,
+        scopes=["https://www.googleapis.com/auth/spreadsheets"],
+    )
+    return build("sheets", "v4", credentials=creds).spreadsheets().values()
+
+
+def _mark_in_progress(svc, spreadsheet_id: str, tab: str, jobs: list[tuple[int, str, str, str, str]], now_iso: str) -> None:
+    data = []
+    for r_num, *_ in jobs:
+        data.append({"range": f"'{tab}'!K{r_num}", "values": [["IN_PROGRESS"]]})
+        data.append({"range": f"'{tab}'!AA{r_num}:AB{r_num}", "values": [["1_GATE1_RUNNING", now_iso]]})
+    if data:
+        svc.batchUpdate(spreadsheetId=spreadsheet_id, body={"valueInputOption": "USER_ENTERED", "data": data}).execute()
+
+
+def _write_live_row(svc, spreadsheet_id: str, tab: str, res: dict[str, Any]) -> None:
+    r_num = res["row"]
+    verdict = res.get("verdict", "ERROR")
+    if verdict == "2_EARLY_EXIT":
+        status = "DONE"
+        last_step = "2_EARLY_EXIT"
+        admit = 0
+        fit = res.get("suggestedFitScore") if res.get("suggestedFitScore") is not None else ""
+        reasons = f"EARLY EXIT: {str(res.get('earlyExitReason') or '')[:350]}"
+    elif verdict in ("3_REQS_EXTRACTED", "PASS_TO_DEEP"):
+        status = "EXTRACTED"
+        last_step = verdict
+        admit = ""
+        fit = ""
+        reasons = ""
+    else:
+        status = "ERROR"
+        last_step = "ERROR"
+        admit = ""
+        fit = ""
+        reasons = str(res.get("error") or res.get("raw") or "")[:300]
+
+    cols_pz = [
+        str(res.get(c) or "")[:1200]
+        for c in (
+            "officialUrl", "applicationPortal", "deadlines", "tuitionAndFee", "minGpa",
+            "subjectPrereqs", "languageReqs", "testsAndInterview", "requiredDocs", "appFee", "specialNotes",
+        )
+    ]
+    row_k_m = [[status, admit, fit]]
+    row_o_af = [[reasons] + cols_pz + [last_step, res.get("updatedAt", ""), str(res.get("admissionTerm") or ""), res.get("tokens", ""), res.get("model", ""), res.get("evalTime", "")]]
+    svc.batchUpdate(
+        spreadsheetId=spreadsheet_id,
+        body={
+            "valueInputOption": "USER_ENTERED",
+            "data": [
+                {"range": f"'{tab}'!K{r_num}:M{r_num}", "values": row_k_m},
+                {"range": f"'{tab}'!O{r_num}:AF{r_num}", "values": row_o_af},
+            ],
+        },
+    ).execute()
+
+
 def parse_range_arg(spec: str) -> tuple[int, int]:
     if "-" in spec:
         a, b = spec.split("-", 1)
@@ -307,6 +371,7 @@ def main() -> None:
     p.add_argument("--model", default="deepseek-chat")
     p.add_argument("--workers", type=int, default=10, help="Concurrent worker threads in batch mode (default 10)")
     p.add_argument("--only-pending", action="store_true", help="Skip non-PENDING rows in batch mode")
+    p.add_argument("--live-sheet", action="store_true", help="Update Google Sheet in real time (IN_PROGRESS -> EXTRACTED/DONE as each worker finishes)")
     p.add_argument("--out", default=None, help="Optional file path to write JSON output cleanly")
     args = p.parse_args()
 
@@ -325,6 +390,10 @@ def main() -> None:
             jobs.append((r_num, pid, cname, uni, link))
 
         t_wall_start = time.monotonic()
+        sheet_lock = threading.Lock()
+        write_svc = _get_write_service() if (args.live_sheet and jobs) else None
+        if write_svc is not None:
+            _mark_in_progress(write_svc, args.spreadsheet_id, args.tab, jobs, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
 
         def _work(job: tuple[int, str, str, str, str]) -> dict[str, Any]:
             r_num, pid, cname, uni, link = job
@@ -345,6 +414,9 @@ def main() -> None:
                     "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 }
             res["row"] = r_num
+            if write_svc is not None:
+                with sheet_lock:
+                    _write_live_row(write_svc, args.spreadsheet_id, args.tab, res)
             return res
 
         results: list[dict[str, Any]] = []

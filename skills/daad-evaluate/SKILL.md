@@ -108,7 +108,7 @@ Score all `EXTRACTED` (including `2_PREFILTERED` and newly unblocked `NEEDS_USER
 - **`scoreReasons`:**
   - Concise, evidence-backed justification citing exact program thresholds/requirements vs. user credentials and preferences.
 
-Write `admissionScore`, `fitScore`, `overallScore` (formula if not already set), `scoreReasons`, `status = DONE`, `lastStep = 4_SCORED`, and `updatedAt` to `Results` and `Logs` matched by `id` via `update_cells`.
+Write `admissionScore`, `fitScore`, `overallScore` (formula if not already set), `scoreReasons`, `status = DONE`, `lastStep = 4_SCORED` (or **preserve `lastStep = 2_EARLY_EXIT`** on Gate-1 early-exit rows so `2_EARLY_EXIT` remains filterable!), and `updatedAt` to `Results` and `Logs` matched by `id` via `update_cells`.
 - Because extraction (`rawExtractsJson` in `Logs`) is decoupled from scoring, if `Applicant Profile` changes later, re-run Step 6 alone to re-score the entire sheet without re-scraping university websites.
 
 ### Step 7: Bottom-of-Tab `Insights` Synthesis (Zero-Overlap Executive View)
